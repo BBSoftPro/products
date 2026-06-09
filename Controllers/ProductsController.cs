@@ -2,6 +2,7 @@
 using BasisBank.ProductCatalog.Api.DTOs.Requests;
 using BasisBank.ProductCatalog.Api.DTOs.Responses;
 using BasisBank.ProductCatalog.Api.Entities;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
@@ -16,38 +17,8 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             _logger = logger;
         }
 
-        [HttpGet("{id}")]
-        public async Task<ActionResult<ProductResponse>> GetProduct(int id) {
-            var product = await _context.Products.FindAsync(id);
-            if (product == null)
-                return NotFound();
-
-            return Ok(ProductResponse.FromEntity(product));
-        }
-
-
-        [HttpPost("check-stock-bulk")]
-        public async Task<ActionResult<List<ProductCheckResponse>>> CheckStockBulk([FromBody] List<ProductCheckRequest> requestedItems) {
-            var productIds = requestedItems.Select(x => x.ProductId).ToList();
-
-            // ვიღებთ მხოლოდ ID-ს და ფასს (არ მოგვაქვს აღწერა, სურათები და ა.შ.)
-            var products = await _context.Products
-                .Where(p => productIds.Contains(p.Id) && p.IsActive)
-                .Select(p => new { p.Id, p.Price, p.StockQuantity }) // მონაცემების ოპტიმიზაცია
-                .ToListAsync();
-
-            var result = products
-                .Where(p => {
-                    var requestedQty = requestedItems.First(ri => ri.ProductId == p.Id).Quantity;
-                    return p.StockQuantity >= requestedQty;
-                })
-                .Select(p => new ProductCheckResponse(p.Id, true, p.Price, "OK"))
-                .ToList();
-
-            return Ok(result);
-        }
-
         [HttpGet]
+        [Authorize(Policy = "MfaRequired", Roles = "User,Admin")]
         public async Task<ActionResult<PaginatedProductResponse>> GetProducts(string? name, int page = 1, int pageSize = 10) {
             // 1. პაგინაციის დაზღვევა
             page = page <= 0 ? 1 : page;
@@ -82,7 +53,19 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             return Ok(response);
         }
 
-        [HttpPost]
+        [HttpGet("{id}/details")]
+        [Authorize(Policy = "MfaRequired", Roles = "User,Admin")]
+        public async Task<ActionResult<ProductResponse>> GetProduct(int id) {
+            var product = await _context.Products.FindAsync(id);
+            if (product == null)
+                return NotFound();
+
+            return Ok(ProductResponse.FromEntity(product));
+        }
+
+        // Create: Admin only
+        [HttpPost("add")]
+        [Authorize(Roles = "Admin")]
         public async Task<ActionResult<ProductResponse>> CreateProduct(ProductCreateRequest request) {
 
             // 1. ვალიდაცია: SKU-ს უნიკალურობა (აუცილებელია!)
@@ -103,14 +86,15 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             _context.Products.Add(product);
             await _context.SaveChangesAsync();
             // 3. Mapping: Entity -> Response DTO
-            //var response = MapToResponse(product);
 
             var response = ProductResponse.FromEntity(product);
 
             return CreatedAtAction(nameof(GetProduct), new { id = product.Id }, response);
         }
 
-        [HttpPut("{id}")]
+        // Update: Admin only
+        [HttpPut("{id}/update")]
+        [Authorize(Roles = "Admin")]
         public async Task<IActionResult> UpdateProduct(int id, ProductUpdateRequest request) {
             if (id != request.Id)
                 return BadRequest("ID-ები არ ემთხვევა.");
@@ -133,8 +117,6 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             existingProduct.StockQuantity = request.StockQuantity;
             existingProduct.IsActive = request.IsActive;
 
-            // შენიშვნა: Name (სახელი) აქ არ წერია, შესაბამისად ის არ შეიცვლება.
-
             try {
                 await _context.SaveChangesAsync();
             }
@@ -150,8 +132,37 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             return NoContent();
         }
 
+        // Bulk stock check: called by Ordering (User)
+        [HttpPost("check-stock-bulk")]
+        [Authorize(Roles = "User,Admin")]
+        public async Task<ActionResult<List<ProductCheckResponse>>> CheckStockBulk([FromBody] List<ProductCheckRequest> requestedItems) {
+            var productIds = requestedItems.Select(x => x.ProductId).ToList();
+
+            // ვიღებთ მხოლოდ ID-ს და ფასს (არ მოგვაქვს აღწერა, სურათები და ა.შ.)
+            var products = await _context.Products
+                .Where(p => productIds.Contains(p.Id) && p.IsActive)
+                .Select(p => new { p.Id, p.Price, p.StockQuantity }) // მონაცემების ოპტიმიზაცია
+                .ToListAsync();
+
+            var result = products
+                .Where(p => {
+                    var requestedQty = requestedItems.First(ri => ri.ProductId == p.Id).Quantity;
+                    return p.StockQuantity >= requestedQty;
+                })
+                .Select(p => new ProductCheckResponse(p.Id, true, p.Price, "OK"))
+                .ToList();
+
+            return Ok(result);
+        }
+
+        // Increase stock: allow User (Orders service) to restore on cancel
         [HttpPut("{id}/increase-stock")]
-        public async Task<IActionResult> IncreaseStock(int id, [FromQuery] int quantity) {
+        [Authorize(Roles = "User")]
+        public async Task<IActionResult> IncreaseStock(
+            int id,
+            [FromQuery] int quantity
+        ) {
+
             if (quantity <= 0)
                 return BadRequest("რაოდენობა უნდა იყოს 0-ზე მეტი.");
 
@@ -183,7 +194,9 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             });
         }
 
+        // Decrease stock: called by Orders on create-order (User)
         [HttpPut("{id}/decrease-stock")]
+        [Authorize(Roles = "User")]
         public async Task<IActionResult> DecreaseStock(int id, [FromQuery] int quantity) {
             if (quantity <= 0) {
                 return BadRequest("რაოდენობა უნდა იყოს 0-ზე მეტი.");
@@ -208,7 +221,7 @@ namespace BasisBank.ProductCatalog.Api.Controllers {
             // 4. ავტომატური დეაქტივაცია
             if (product.StockQuantity == 0) {
                 product.IsActive = false;
-                _logger.LogInformation($"პროდუქტი (ID: {id}) ავტომატურად დეაქტივირდა მარაგის ამოწურვის გამო.");
+                _logger.LogInformation($"პროდუქტი (ID: {id}) ავტომატურად დეაქტიურებულია მარაგის ამოწურვის გამო.");
             }
 
             try {
